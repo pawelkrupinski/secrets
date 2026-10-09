@@ -35,6 +35,7 @@ func printUsage() {
       list NAMESPACE                   list stored key names in NAMESPACE, with descriptions (not values)
       list NAMESPACE KEY                list KEY's description + stored tag variants (not values)
       ssh-keygen LABEL                 create a Secure Enclave SSH key (needs `secrets unlock ssh`); prints its public key
+      run NAMESPACE [ENV[=KEY]...] -- CMD   run CMD with vault keys as env vars (all untagged keys if none named)
       seal-all                         encrypt every stored value with this Mac's Secure Enclave key (one Touch ID)
       ssh-keys                         print the public keys the ssh agent serves (authorized_keys lines)
       daemon                            run the background daemon (used by the LaunchAgent — don't call directly)
@@ -177,6 +178,9 @@ case "delete":
 case "ssh-keygen":
     guard arguments.count > 2 else { print("usage: secrets ssh-keygen LABEL"); exit(1) }
     runClient(Request(op: "ssh-keygen", namespace: "ssh", key: arguments[2], value: nil, tags: nil))
+
+case "run":
+    runWithSecrets(Array(arguments.dropFirst(2)))
 
 case "seal-all":
     runClient(Request(op: "seal-all", namespace: nil, key: nil, value: nil, tags: nil))
