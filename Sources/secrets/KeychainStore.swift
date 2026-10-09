@@ -41,8 +41,12 @@ struct KeychainStore {
     /// itself a prompt. The unsuffixed `dev.pawel.secrets.<ns>` items are the
     /// pre-migration copies.
     static func service(for namespace: String) -> String {
-        "dev.pawel.secrets.v2.\(namespace)"
+        servicePrefix + namespace
     }
+
+    /// Overridable so a test daemon works on its own items and never on the
+    /// real vault's (see SECRETS_SOCKET_PATH in main.swift).
+    static let servicePrefix = ProcessInfo.processInfo.environment["SECRETS_KEYCHAIN_PREFIX"] ?? "dev.pawel.secrets.v2."
 
     /// The `kind` attribute (kSecAttrDescription) of a key that has been
     /// deleted but could not be REMOVED. Only the build that created an item
@@ -56,7 +60,7 @@ struct KeychainStore {
     private static let liveKind = "secrets"
 
     static func set(namespace: String, key: String, value: String) throws {
-        let data = Data(value.utf8)
+        let data = Data(try VaultSeal.seal(value, service: service(for: namespace), account: key).utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service(for: namespace),
@@ -97,10 +101,55 @@ struct KeychainStore {
         guard let item = result as? [String: Any],
               item[kSecAttrDescription as String] as? String != tombstoneKind,
               let data = item[kSecValueData as String] as? Data,
-              let value = String(data: data, encoding: .utf8) else {
+              let stored = String(data: data, encoding: .utf8) else {
             throw KeychainError.notFound
         }
-        return value
+        return try VaultSeal.open(stored, service: service(for: namespace), account: key)
+    }
+
+    /// Re-writes every legacy plaintext value in `namespace` sealed. Returns
+    /// (sealed now, already sealed). Values are read and written through the
+    /// normal path, so a value that fails to round-trip is left untouched.
+    static func sealPlainValues(namespace: String) throws -> (sealed: Int, alreadySealed: Int) {
+        var sealed = 0, already = 0
+        for entry in try listWithComments(namespace: namespace) {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service(for: namespace),
+                kSecAttrAccount as String: entry.key,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne
+            ]
+            var result: AnyObject?
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+                  let data = result as? Data, let stored = String(data: data, encoding: .utf8) else { continue }
+            if VaultSeal.isSealed(stored) { already += 1; continue }
+            try set(namespace: namespace, key: entry.key, value: stored)
+            guard try get(namespace: namespace, key: entry.key) == stored else {
+                throw KeychainError.unhandled(errSecDecode)
+            }
+            sealed += 1
+        }
+        return (sealed, already)
+    }
+
+    /// Every namespace that has at least one item, from attributes alone.
+    static func allNamespaces() throws -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw KeychainError.unhandled(status) }
+        let names = items.compactMap { item -> String? in
+            guard let service = item[kSecAttrService as String] as? String, service.hasPrefix(servicePrefix) else { return nil }
+            let namespace = String(service.dropFirst(servicePrefix.count))
+            return isValidNamespace(namespace) ? namespace : nil   // "__vault" (the enclave key) is removed below
+        }
+        return Set(names).subtracting(["__vault"]).sorted()
     }
 
     static func delete(namespace: String, key: String) throws {

@@ -5,6 +5,8 @@ let socketDir = NSString(string: "~/Library/Application Support/secrets").expand
 // migrate between builds and to test one before installing it. Keep it short:
 // a Unix socket path is capped at 104 bytes.
 let socketPath = ProcessInfo.processInfo.environment["SECRETS_SOCKET_PATH"] ?? socketDir + "/secrets.sock"
+// Point ssh here: `IdentityAgent ~/Library/Application Support/secrets/ssh-agent.sock` in ~/.ssh/config.
+let sshAgentSocketPath = ProcessInfo.processInfo.environment["SECRETS_SSH_AGENT_SOCKET_PATH"] ?? socketDir + "/ssh-agent.sock"
 
 func printUsage() {
     print("""
@@ -32,6 +34,9 @@ func printUsage() {
       delete NAMESPACE KEY [tag=value...]  remove KEY (untagged, or one tagged variant)
       list NAMESPACE                   list stored key names in NAMESPACE, with descriptions (not values)
       list NAMESPACE KEY                list KEY's description + stored tag variants (not values)
+      ssh-keygen LABEL                 create a Secure Enclave SSH key (needs `secrets unlock ssh`); prints its public key
+      seal-all                         encrypt every stored value with this Mac's Secure Enclave key (one Touch ID)
+      ssh-keys                         print the public keys the ssh agent serves (authorized_keys lines)
       daemon                            run the background daemon (used by the LaunchAgent — don't call directly)
 
     examples:
@@ -90,8 +95,10 @@ func runClient(_ request: Request) {
             exit(1)
         }
         switch request.op {
-        case "get":
+        case "get", "ssh-keygen":
             print(response.value ?? "")
+        case "ssh-keys", "seal-all":
+            for line in response.keys ?? [] { print(line) }
         case "list":
             for key in response.keys ?? [] { print(key) }
         case "status":
@@ -122,6 +129,10 @@ case "daemon":
         atPath: socketDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     chmod(socketDir, 0o700)
     let daemon = Daemon()
+    let agent = SSHAgent(socketPath: sshAgentSocketPath, daemon: daemon)
+    Thread.detachNewThread {
+        do { try agent.run() } catch { log("ssh-agent failed to start: \(error)") }
+    }
     let server = SocketServer(socketPath: socketPath, daemon: daemon)
     try server.run()
 
@@ -162,6 +173,16 @@ case "delete":
     guard arguments.count > 3 else { print("usage: secrets delete NAMESPACE KEY [tag=value ...]"); exit(1) }
     guard let tags = parseTags(Array(arguments[4...])) else { print("bad tag argument, expected key=value"); exit(1) }
     runClient(Request(op: "delete", namespace: arguments[2], key: arguments[3], value: nil, tags: tags))
+
+case "ssh-keygen":
+    guard arguments.count > 2 else { print("usage: secrets ssh-keygen LABEL"); exit(1) }
+    runClient(Request(op: "ssh-keygen", namespace: "ssh", key: arguments[2], value: nil, tags: nil))
+
+case "seal-all":
+    runClient(Request(op: "seal-all", namespace: nil, key: nil, value: nil, tags: nil))
+
+case "ssh-keys":
+    runClient(Request(op: "ssh-keys", namespace: nil, key: nil, value: nil, tags: nil))
 
 case "list":
     guard arguments.count > 2 else { print("usage: secrets list NAMESPACE [KEY]"); exit(1) }

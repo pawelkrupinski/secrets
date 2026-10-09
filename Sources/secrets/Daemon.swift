@@ -50,6 +50,11 @@ private func invalidName(in request: Request) -> String? {
 /// Unlocking `movies` never authorizes `bitcashier`, even for the exact same
 /// session — each namespace is its own Touch ID grant, since an agent is
 /// never meant to be working across both at once.
+/// Unlocking one of these also unlocks `ssh` for the same session, so a day's
+/// work in that project costs one Touch ID, not one for secrets and another
+/// for git/ssh. `secrets unlock ssh` still unlocks ssh on its own.
+let namespacesThatAlsoUnlockSSH: Set<String> = ["bitcashier", "movies"]
+
 final class Daemon {
     private var authorizedNamespaces: [SessionAnchor: Set<String>] = [:]
     private let queue = DispatchQueue(label: "dev.pawel.secrets.daemon")
@@ -66,7 +71,55 @@ final class Daemon {
             return Response(ok: false, value: nil, keys: nil, locked: nil, error: problem)
         }
 
+        // The ssh namespace holds Secure Enclave key blobs: usable only through
+        // the agent, never handed out or overwritten through the generic ops.
+        if request.namespace == SSHAgent.namespace, ["get", "set", "undo", "describe"].contains(request.op) {
+            return Response(ok: false, value: nil, keys: nil, locked: nil,
+                             error: "the ssh namespace is sign-only: use `secrets ssh-keygen` / `secrets ssh-keys`")
+        }
+
         switch request.op {
+        case "ssh-keygen":
+            guard let label = request.key, isValidKeyLabel(label) else {
+                return Response(ok: false, value: nil, keys: nil, locked: nil,
+                                 error: "usage: secrets ssh-keygen LABEL  (letters, digits, . _ -; up to 64)")
+            }
+            return requireUnlocked(anchor, namespace: SSHAgent.namespace) { _ in
+                do {
+                    let identity = try SSHAgent.generate(label: label)
+                    log("ssh-keygen: created Secure Enclave key '\(label)'")
+                    return Response(ok: true, value: identity.authorizedKeysLine, keys: nil, locked: false, error: nil)
+                } catch {
+                    return Response(ok: false, value: nil, keys: nil, locked: false, error: "\(error)")
+                }
+            }
+
+        case "seal-all":
+            // Its own prompt rather than a namespace unlock: it rewrites every
+            // namespace, including ones this session never unlocked.
+            guard unlockGate.wait(timeout: .now()) == .success else {
+                return Response(ok: false, value: nil, keys: nil, locked: nil, error: "another prompt is already open")
+            }
+            defer { unlockGate.signal() }
+            let (approved, why) = authenticate(reason: "Encrypt every secrets-vault value with this Mac's Secure Enclave key",
+                                               namespace: "(all)")
+            guard approved else { return Response(ok: false, value: nil, keys: nil, locked: nil, error: why ?? "not approved") }
+            do {
+                var lines: [String] = []
+                for namespace in try KeychainStore.allNamespaces() {
+                    let result = try KeychainStore.sealPlainValues(namespace: namespace)
+                    lines.append("\(namespace): sealed \(result.sealed), already sealed \(result.alreadySealed)")
+                }
+                log("seal-all: " + lines.joined(separator: "; "))
+                return Response(ok: true, value: nil, keys: lines, locked: nil, error: nil)
+            } catch {
+                return Response(ok: false, value: nil, keys: nil, locked: nil, error: "\(error)")
+            }
+
+        case "ssh-keys":
+            // Public keys only, so no unlock: they belong in authorized_keys.
+            return Response(ok: true, value: nil, keys: SSHAgent.identities().map(\.authorizedKeysLine), locked: nil, error: nil)
+
         case "unlock":
             guard let namespace = request.namespace, isValidNamespace(namespace) else {
                 return Response(ok: false, value: nil, keys: nil, locked: true,
@@ -229,24 +282,64 @@ final class Daemon {
         }
         defer { unlockGate.signal() }
 
+        let displayPath = anchor.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        let alsoSSH = namespacesThatAlsoUnlockSSH.contains(namespace)
+        let what = alsoSSH ? "'\(namespace)' and SSH" : "'\(namespace)'"
+        let (success, failureReason) = authenticate(reason: "Unlock \(what) for \(displayPath) (pid \(anchor.pid))",
+                                                    namespace: namespace)
+        if success {
+            let granted: Set<String> = alsoSSH ? [namespace, SSHAgent.namespace] : [namespace]
+            queue.sync { authorizedNamespaces[anchor, default: []].formUnion(granted) }
+            log("unlocked \(granted.sorted().joined(separator: "+")) for pid \(anchor.pid) (\(anchor.path))")
+            return Response(ok: true, value: nil, keys: nil, locked: false, error: nil)
+        } else {
+            log("unlock of '\(namespace)' failed: \(failureReason ?? "unknown")")
+            return Response(ok: false, value: nil, keys: nil, locked: true, error: failureReason ?? "authentication failed")
+        }
+    }
+
+    /// For the ssh agent: true when `anchor` already holds `namespace`, else
+    /// one Touch ID prompt and true on success. Unlike `unlock`, a caller that
+    /// finds a prompt already open WAITS for it instead of failing: a ProxyJump
+    /// starts two ssh processes in the same session that both need a
+    /// signature, and the second should ride on the first one's answer.
+    func ensureUnlocked(anchor: SessionAnchor?, namespace: String, purpose: String) -> Bool {
+        guard let anchor else { return false }
+        if queue.sync(execute: { liveNamespaces(for: anchor).contains(namespace) }) { return true }
+        guard unlockGate.wait(timeout: .now() + 175) == .success else { return false }
+        defer { unlockGate.signal() }
+        if queue.sync(execute: { liveNamespaces(for: anchor).contains(namespace) }) { return true }
+
+        let displayPath = anchor.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        let (success, failureReason) = authenticate(
+            reason: "Use \(purpose). Unlocks SSH for \(displayPath) (pid \(anchor.pid)) until it exits",
+            namespace: namespace)
+        guard success else {
+            log("ssh unlock failed: \(failureReason ?? "unknown")")
+            return false
+        }
+        queue.sync { _ = authorizedNamespaces[anchor, default: []].insert(namespace) }
+        log("unlocked namespace '\(namespace)' for pid \(anchor.pid) (\(anchor.path)) via ssh-agent")
+        return true
+    }
+
+    /// One Touch ID (or password) prompt. Callers hold `unlockGate`.
+    private func authenticate(reason: String, namespace: String) -> (Bool, String?) {
         let context = LAContext()
         var policy: LAPolicy = .deviceOwnerAuthenticationWithBiometrics
         var evalError: NSError?
         if !context.canEvaluatePolicy(policy, error: &evalError) {
             policy = .deviceOwnerAuthentication
             guard context.canEvaluatePolicy(policy, error: &evalError) else {
-                return Response(ok: false, value: nil, keys: nil, locked: true,
-                                 error: "authentication unavailable: \(evalError?.localizedDescription ?? "unknown")")
+                return (false, "authentication unavailable: \(evalError?.localizedDescription ?? "unknown")")
             }
         }
 
         // The prompt is the user's only chance to notice a request they didn't
         // make: any local process can ask for an unlock and hope the user
-        // approves it reflexively. Naming the exact requesting executable and
-        // pid lets an unexpected one stand out; a bare basename like "zsh"
-        // wouldn't.
-        let displayPath = anchor.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
-        let reason = "Unlock '\(namespace)' for \(displayPath) (pid \(anchor.pid))"
+        // approves it reflexively. Callers name the exact requesting
+        // executable and pid (and for ssh, the command) so an unexpected one
+        // stands out; a bare basename like "zsh" wouldn't.
         let semaphore = DispatchSemaphore(value: 0)
         var success = false
         var failureReason: String?
@@ -264,16 +357,15 @@ final class Daemon {
         if semaphore.wait(timeout: .now() + 170) == .timedOut {
             context.invalidate()
             log("unlock of '\(namespace)' abandoned: prompt unanswered")
-            return Response(ok: false, value: nil, keys: nil, locked: true, error: "Touch ID prompt timed out")
+            return (false, "Touch ID prompt timed out")
         }
 
-        if success {
-            queue.sync { _ = authorizedNamespaces[anchor, default: []].insert(namespace) }
-            log("unlocked namespace '\(namespace)' for pid \(anchor.pid) (\(anchor.path))")
-            return Response(ok: true, value: nil, keys: nil, locked: false, error: nil)
-        } else {
-            log("unlock of '\(namespace)' failed: \(failureReason ?? "unknown")")
-            return Response(ok: false, value: nil, keys: nil, locked: true, error: failureReason ?? "authentication failed")
-        }
+        return (success, failureReason)
     }
+}
+
+/// SSH key labels end up in authorized_keys comments and Keychain key names.
+func isValidKeyLabel(_ label: String) -> Bool {
+    guard !label.isEmpty, label.count <= 64 else { return false }
+    return label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }
 }

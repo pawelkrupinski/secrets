@@ -95,6 +95,56 @@ enum ProcessAncestry {
         return fallback
     }
 
+    private static let shells: Set<String> = ["zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh"]
+
+    /// The anchor for ssh-agent requests. Inside Claude Code it is the same as
+    /// `sessionAnchor`. Outside, the immediate parent would be the wrong pin:
+    /// ssh's parent is often git, or the outer ssh of a ProxyJump, which die
+    /// within seconds -- so every `git push` would ask for Touch ID again.
+    /// Instead the pin is the OUTERMOST shell above the caller: the terminal
+    /// tab's login shell, so one unlock covers everything started from that
+    /// tab and ends when the tab closes. With no shell above (a launchd job),
+    /// it falls back to `sessionAnchor`'s immediate parent.
+    static func terminalSessionAnchor(forPeerPID peerPID: pid_t, maxDepth: Int = 24) -> SessionAnchor? {
+        var pid = peerPID
+        var outermostShell: SessionAnchor?
+        for _ in 0..<maxDepth {
+            guard let parent = parentPID(of: pid), parent > 1, let candidate = anchor(for: parent) else { break }
+            if looksLikeClaudeCode(candidate.path) { return candidate }
+            if shells.contains((candidate.path as NSString).lastPathComponent) { outermostShell = candidate }
+            pid = parent
+        }
+        return outermostShell ?? sessionAnchor(forPeerPID: peerPID, maxDepth: maxDepth)
+    }
+
+    /// The process's argv joined with spaces (KERN_PROCARGS2), for the Touch
+    /// ID prompt: "ssh git@github.com git-receive-pack ..." tells the user what
+    /// they are approving far better than a pid. Capped, control characters
+    /// dropped, since it is shown in a system dialog.
+    static func commandLine(of pid: pid_t) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return nil }
+        let argc = Int(buffer[0]) | Int(buffer[1]) << 8 | Int(buffer[2]) << 16 | Int(buffer[3]) << 24
+        // layout: argc, executable path, NUL padding, then argc NUL-terminated args
+        var index = 4
+        while index < size, buffer[index] != 0 { index += 1 }
+        while index < size, buffer[index] == 0 { index += 1 }
+        var args: [String] = []
+        while args.count < argc, index < size {
+            let start = index
+            while index < size, buffer[index] != 0 { index += 1 }
+            args.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            index += 1
+        }
+        guard !args.isEmpty else { return nil }
+        args[0] = (args[0] as NSString).lastPathComponent
+        let joined = sanitizedForTerminal(args.joined(separator: " "))
+        return joined.count > 160 ? String(joined.prefix(160)) + "…" : joined
+    }
+
     /// Re-checks that the pinned anchor is still the same live process
     /// instance: same executable AND same start time, so a later process that
     /// reuses the pid — even one running the same binary — doesn't inherit it.

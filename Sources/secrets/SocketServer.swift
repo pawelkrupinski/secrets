@@ -25,42 +25,7 @@ final class SocketServer {
     }
 
     func run() throws {
-        // A client that disconnects before reading its response makes the
-        // daemon's write() raise SIGPIPE, whose default action kills the
-        // process — and with it every session's unlock. Any local process could
-        // do that on purpose. Ignoring the signal turns that write() into a
-        // plain EPIPE error, which is harmless.
-        signal(SIGPIPE, SIG_IGN)
-
-        // bind() creates the socket file with the umask applied. Setting the
-        // umask first means it never exists — not even for an instant — with
-        // bits another user could connect through; chmod-after-bind leaves a
-        // window.
-        umask(0o077)
-
-        unlink(socketPath)
-        listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard listenFD >= 0 else { throw POSIXError(.EIO) }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(socketPath.utf8)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            let buffer = raw.bindMemory(to: Int8.self)
-            for (index, byte) in pathBytes.enumerated() { buffer[index] = Int8(bitPattern: byte) }
-            buffer[pathBytes.count] = 0
-        }
-
-        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let bindResult = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listenFD, $0, addrLen) }
-        }
-        guard bindResult == 0 else { throw POSIXError(.EADDRINUSE) }
-        chmod(socketPath, 0o600)
-        // Larger than the connection cap, so a burst is judged by the cap
-        // (accepted, then closed if over) rather than refused by the kernel
-        // queue before the daemon ever sees it.
-        guard listen(listenFD, 64) == 0 else { throw POSIXError(.EIO) }
+        listenFD = try listenUnixSocket(at: socketPath)
         log("listening on \(socketPath)")
 
         while true {
@@ -141,5 +106,45 @@ func writeFully(_ fd: Int32, _ bytes: [UInt8]) {
     }
 }
 
-extension SocketServer {
+/// Creates, binds and listens on a 0600 Unix socket at `socketPath`. Shared by
+/// the secrets socket and the ssh-agent socket so both get the same hardening.
+func listenUnixSocket(at socketPath: String) throws -> Int32 {
+    // A client that disconnects before reading its response makes the
+    // daemon's write() raise SIGPIPE, whose default action kills the
+    // process — and with it every session's unlock. Any local process could
+    // do that on purpose. Ignoring the signal turns that write() into a
+    // plain EPIPE error, which is harmless.
+    signal(SIGPIPE, SIG_IGN)
+
+    // bind() creates the socket file with the umask applied. Setting the
+    // umask first means it never exists — not even for an instant — with
+    // bits another user could connect through; chmod-after-bind leaves a
+    // window.
+    umask(0o077)
+
+    unlink(socketPath)
+    let listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard listenFD >= 0 else { throw POSIXError(.EIO) }
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.utf8)
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        let buffer = raw.bindMemory(to: Int8.self)
+        for (index, byte) in pathBytes.enumerated() { buffer[index] = Int8(bitPattern: byte) }
+        buffer[pathBytes.count] = 0
+    }
+
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let bindResult = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listenFD, $0, addrLen) }
+    }
+    guard bindResult == 0 else { throw POSIXError(.EADDRINUSE) }
+    chmod(socketPath, 0o600)
+    // Larger than the connection cap, so a burst is judged by the cap
+    // (accepted, then closed if over) rather than refused by the kernel
+    // queue before the daemon ever sees it.
+    guard listen(listenFD, 64) == 0 else { throw POSIXError(.EIO) }
+    return listenFD
 }
+
