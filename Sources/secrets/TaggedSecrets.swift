@@ -158,7 +158,16 @@ enum TaggedSecrets {
     }
 
     static func delete(namespace: String, key: String, tags: [String: String]) throws {
-        guard let existingRaw = try? KeychainStore.get(namespace: namespace, key: key) else {
+        let existingRaw: String
+        do {
+            existingRaw = try KeychainStore.get(namespace: namespace, key: key)
+        } catch VaultSeal.SealError.undecodable where tags.isEmpty {
+            // A value that no longer opens (damaged, or sealed by another Mac's
+            // key) can't be read -- but it must still be removable, or it sits
+            // in `list` for good: `delete` used to answer "not found" for it.
+            try KeychainStore.delete(namespace: namespace, key: key)
+            return
+        } catch {
             throw KeychainError.notFound
         }
         guard let envelope = try loadEnvelope(existingRaw) else {
