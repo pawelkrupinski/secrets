@@ -231,6 +231,15 @@ final class Daemon {
                 }
             }
 
+        case "doctor":
+            // Opens values but returns only key names and what is wrong.
+            return requireUnlocked(anchor, namespace: request.namespace) { namespace in
+                let report = TaggedSecrets.doctor(namespace: namespace, keys: request.key.map { [$0] })
+                let broken = report.filter { $0.problem != nil }.map(\.key)
+                log("doctor \(namespace): \(report.count) checked, broken: \(broken.isEmpty ? "none" : broken.joined(separator: ", "))")
+                return Response(ok: true, value: nil, keys: report.map(\.line), locked: false, error: nil, broken: broken)
+            }
+
         case "describe":
             return requireUnlocked(anchor, namespace: request.namespace) { namespace in
                 do {

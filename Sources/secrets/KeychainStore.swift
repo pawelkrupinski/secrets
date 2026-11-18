@@ -221,3 +221,24 @@ struct KeychainStore {
             .sorted { $0.key < $1.key }
     }
 }
+
+/// The item storage TaggedSecrets works over: one opened (plaintext) string
+/// per (namespace, key). KeychainStore seals into the Keychain; the tests use
+/// an in-memory store sealing with a software key.
+protocol SecretItemStore {
+    func get(namespace: String, key: String) throws -> String
+    func set(namespace: String, key: String, value: String) throws
+    func delete(namespace: String, key: String) throws
+    func setComment(namespace: String, key: String, comment: String) throws
+    func keys(namespace: String) throws -> [String]
+}
+
+extension KeychainStore: SecretItemStore {
+    func get(namespace: String, key: String) throws -> String { try Self.get(namespace: namespace, key: key) }
+    func set(namespace: String, key: String, value: String) throws { try Self.set(namespace: namespace, key: key, value: value) }
+    func delete(namespace: String, key: String) throws { try Self.delete(namespace: namespace, key: key) }
+    func setComment(namespace: String, key: String, comment: String) throws {
+        try Self.setComment(namespace: namespace, key: key, comment: comment)
+    }
+    func keys(namespace: String) throws -> [String] { try Self.listWithComments(namespace: namespace).map(\.key) }
+}

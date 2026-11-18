@@ -24,6 +24,16 @@ import Security
 /// copied onto another item fails to open instead of being served as that
 /// item. A value without the prefix is a legacy plaintext value: read as-is,
 /// sealed on its next write or by `secrets seal-all`.
+/// What sealing needs from the vault key: its public half and ECDH. The
+/// Secure Enclave key and a software key both have exactly these members.
+protocol VaultKeyAgreement {
+    var publicKey: P256.KeyAgreement.PublicKey { get }
+    func sharedSecretFromKeyAgreement(with publicKeyShare: P256.KeyAgreement.PublicKey) throws -> SharedSecret
+}
+
+extension SecureEnclave.P256.KeyAgreement.PrivateKey: VaultKeyAgreement {}
+extension P256.KeyAgreement.PrivateKey: VaultKeyAgreement {}
+
 enum VaultSeal {
     static let prefix = "se1:"
     private static var keyService: String { KeychainStore.servicePrefix + "__vault" }
@@ -47,22 +57,35 @@ enum VaultSeal {
     static func isSealed(_ stored: String) -> Bool { stored.hasPrefix(prefix) }
 
     static func seal(_ plaintext: String, service: String, account: String) throws -> String {
-        let enclaveKey = try vaultKey()
+        try seal(plaintext, service: service, account: account, with: try vaultKey())
+    }
+
+    static func open(_ stored: String, service: String, account: String) throws -> String {
+        guard isSealed(stored) else { return stored }
+        return try open(stored, service: service, account: account, with: try vaultKey())
+    }
+
+    /// The format, over any P-256 key-agreement key: the enclave key in the
+    /// daemon, a software key in the tests.
+    static func seal(_ plaintext: String, service: String, account: String, with vaultKey: some VaultKeyAgreement) throws -> String {
         let ephemeral = P256.KeyAgreement.PrivateKey()
-        let symmetric = try derive(try ephemeral.sharedSecretFromKeyAgreement(with: enclaveKey.publicKey),
+        let symmetric = try derive(try ephemeral.sharedSecretFromKeyAgreement(with: vaultKey.publicKey),
                                    ephemeralPublic: ephemeral.publicKey)
         let box = try AES.GCM.seal(Data(plaintext.utf8), using: symmetric, authenticating: aad(service, account))
         guard let combined = box.combined else { throw SealError.undecodable }
         return prefix + (ephemeral.publicKey.x963Representation + combined).base64EncodedString()
     }
 
-    static func open(_ stored: String, service: String, account: String) throws -> String {
+    /// The shortest valid blob is an EMPTY plaintext: 65 + 12 nonce + 16 tag.
+    /// `>` here once refused exactly that length, so an empty value `set` had
+    /// sealed reported "does not open (damaged…)" instead of being empty.
+    static func open(_ stored: String, service: String, account: String, with vaultKey: some VaultKeyAgreement) throws -> String {
         guard isSealed(stored) else { return stored }
-        guard let blob = Data(base64Encoded: String(stored.dropFirst(prefix.count))), blob.count > 65 + 28,
+        guard let blob = Data(base64Encoded: String(stored.dropFirst(prefix.count))), blob.count >= 65 + 28,
               let ephemeralPublic = try? P256.KeyAgreement.PublicKey(x963Representation: blob.prefix(65)) else {
             throw SealError.undecodable
         }
-        let shared = try vaultKey().sharedSecretFromKeyAgreement(with: ephemeralPublic)
+        let shared = try vaultKey.sharedSecretFromKeyAgreement(with: ephemeralPublic)
         let symmetric = try derive(shared, ephemeralPublic: ephemeralPublic)
         guard let box = try? AES.GCM.SealedBox(combined: blob.dropFirst(65)),
               let plain = try? AES.GCM.open(box, using: symmetric, authenticating: aad(service, account)),

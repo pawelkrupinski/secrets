@@ -14,4 +14,6 @@ struct Response: Codable {
     let keys: [String]?
     let locked: Bool?
     let error: String?
+    /// `doctor`: the keys whose value does not open to something usable.
+    var broken: [String]? = nil
 }

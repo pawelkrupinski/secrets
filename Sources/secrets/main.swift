@@ -28,7 +28,10 @@ func printUsage() {
       lock-all                         panic switch: clear EVERY session's unlocks, from anywhere
       status [NAMESPACE]               show unlocked namespaces, or whether one is unlocked
       get NAMESPACE KEY [tag=value...] print the secret value for KEY (untagged, or the matching tagged variant)
-      set NAMESPACE KEY [tag=value...] store KEY, reading its value from stdin
+      set NAMESPACE KEY [tag=value...] store KEY, reading its value from stdin (refuses empty input)
+      set NAMESPACE KEY --from-clipboard [--clear-clipboard] [tag=value...]
+                                       store KEY from the clipboard (works without a terminal, e.g. Claude Code's `!`)
+      doctor NAMESPACE [KEY]           open every value (or KEY's) and name the broken ones, never printing values
       describe NAMESPACE KEY           set/update KEY's description, reading it from stdin
       undo NAMESPACE KEY               restore the value the last `set` overwrote (one level)
       delete NAMESPACE KEY [tag=value...]  remove KEY (untagged, or one tagged variant)
@@ -58,24 +61,6 @@ func readStdin() -> String {
     return input
 }
 
-/// A secret typed at an interactive terminal must not echo to the screen
-/// (shoulder-surfing, scrollback, terminal session recordings). Piped or
-/// heredoc input isn't a tty and is read as-is.
-func readSecretFromStdin() -> String {
-    guard isatty(0) != 0 else { return readStdin() }
-    var original = termios()
-    tcgetattr(0, &original)
-    var quiet = original
-    quiet.c_lflag &= ~tcflag_t(ECHO)
-    tcsetattr(0, TCSANOW, &quiet)
-    defer {
-        tcsetattr(0, TCSANOW, &original)
-        FileHandle.standardError.write("\n".data(using: .utf8)!)
-    }
-    FileHandle.standardError.write("Enter value (input hidden; press Enter, then Ctrl-D): ".data(using: .utf8)!)
-    return readStdin()
-}
-
 func parseTags(_ args: [String]) -> [String: String]? {
     var tags: [String: String] = [:]
     for arg in args {
@@ -88,12 +73,19 @@ func parseTags(_ args: [String]) -> [String: String]? {
     return tags
 }
 
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write("error: \(message)\n".data(using: .utf8)!)
+    exit(1)
+}
+
+/// Exits non-zero on any failure, so a caller that runs on (the clipboard
+/// clear) only does so after an ok. For `set`, the daemon answers ok only
+/// once the stored value has been opened again and matched.
 func runClient(_ request: Request) {
     do {
         let response = try sendRequest(request, socketPath: socketPath)
         if !response.ok {
-            FileHandle.standardError.write("error: \(response.error ?? "unknown")\n".data(using: .utf8)!)
-            exit(1)
+            fail(response.error ?? "unknown")
         }
         switch request.op {
         case "get", "ssh-keygen":
@@ -102,6 +94,10 @@ func runClient(_ request: Request) {
             for line in response.keys ?? [] { print(line) }
         case "list":
             for key in response.keys ?? [] { print(key) }
+        case "doctor":
+            for line in response.keys ?? [] { print(line) }
+            let broken = response.broken ?? []
+            if !broken.isEmpty { fail("\(broken.count) broken: \(broken.joined(separator: ", ")) -- set each again") }
         case "status":
             if request.namespace != nil {
                 print((response.locked ?? true) ? "locked" : "unlocked")
@@ -113,8 +109,7 @@ func runClient(_ request: Request) {
             print("ok")
         }
     } catch {
-        FileHandle.standardError.write("error: \(error)\n".data(using: .utf8)!)
-        exit(1)
+        fail("\(error)")
     }
 }
 
@@ -158,9 +153,33 @@ case "get":
     runClient(Request(op: "get", namespace: arguments[2], key: arguments[3], value: nil, tags: tags))
 
 case "set":
-    guard arguments.count > 3 else { print("usage: secrets set NAMESPACE KEY [tag=value ...]   (value read from stdin)"); exit(1) }
-    guard let tags = parseTags(Array(arguments[4...])) else { print("bad tag argument, expected key=value"); exit(1) }
-    runClient(Request(op: "set", namespace: arguments[2], key: arguments[3], value: readSecretFromStdin(), tags: tags))
+    guard arguments.count > 3 else {
+        print("usage: secrets set NAMESPACE KEY [--from-clipboard [--clear-clipboard]] [tag=value ...]   (value read from stdin)")
+        exit(1)
+    }
+    var rest = Array(arguments[4...])
+    let fromClipboard = rest.contains("--from-clipboard")
+    let clearClipboard = rest.contains("--clear-clipboard")
+    rest.removeAll { $0 == "--from-clipboard" || $0 == "--clear-clipboard" }
+    guard !clearClipboard || fromClipboard else { fail("--clear-clipboard goes with --from-clipboard") }
+    guard let tags = parseTags(rest) else { print("bad tag argument, expected key=value"); exit(1) }
+    do {
+        if fromClipboard {
+            let clipboard = try SecretInput.readClipboard()
+            runClient(Request(op: "set", namespace: arguments[2], key: arguments[3], value: clipboard.value, tags: tags))
+            if clearClipboard, !SecretInput.clearClipboard(ifUnchangedSince: clipboard.changeCount) {
+                FileHandle.standardError.write("note: the clipboard changed since it was read; left it alone\n".data(using: .utf8)!)
+            }
+        } else {
+            runClient(Request(op: "set", namespace: arguments[2], key: arguments[3], value: try SecretInput.fromStandardInput(), tags: tags))
+        }
+    } catch {
+        fail("\(error)")
+    }
+
+case "doctor":
+    guard arguments.count > 2 else { print("usage: secrets doctor NAMESPACE [KEY]"); exit(1) }
+    runClient(Request(op: "doctor", namespace: arguments[2], key: arguments.count > 3 ? arguments[3] : nil, value: nil, tags: nil))
 
 case "describe":
     guard arguments.count > 3 else { print("usage: secrets describe NAMESPACE KEY   (description read from stdin)"); exit(1) }

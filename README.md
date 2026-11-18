@@ -125,6 +125,10 @@ cd ~/projects/secrets
 ./scripts/install.sh
 ```
 
+`swift test` runs the vault logic (sealing, set/get, input reading, doctor)
+against a software P-256 key and an in-memory item store, never the real
+Keychain or Secure Enclave.
+
 This builds a release binary, installs it to `~/.local/bin/secrets`,
 writes `~/Library/LaunchAgents/dev.pawel.secretsd.plist`, and loads it
 with `launchctl` so the daemon starts now and on every login. It starts
@@ -189,6 +193,8 @@ secrets unlock movies                        # Touch ID prompt; authorizes this 
 secrets status                                # lists which namespaces are unlocked for this session
 secrets status movies                         # "locked" or "unlocked", for just that namespace
 secrets set movies TMDB_API_KEY   <<< "abc123"   # value read from stdin
+secrets set movies TMDB_API_KEY --from-clipboard [--clear-clipboard]  # value from the clipboard
+secrets doctor movies [KEY]      # open every value, name the broken ones (never prints values)
 secrets get movies TMDB_API_KEY                  # prints the raw value
 secrets list movies              # key names only, never values
 secrets delete movies TMDB_API_KEY
@@ -197,6 +203,17 @@ secrets lock movies              # end authorization for just "movies"
 secrets lock                     # end authorization for every namespace (this session)
 secrets lock-all                 # panic switch: clear EVERY session's unlocks, from any terminal
 ```
+
+`set` refuses, exiting non-zero and storing nothing, when its input is empty
+or blank, not valid UTF-8, or fails mid-read — and when stdin is neither a
+terminal nor sends anything, which is what Claude Code's `!` prefix gives it
+(on 2026-11-18 a `! secrets set` there read nothing, sealed `""`, and printed
+`ok`). From `!`, copy the value and use `--from-clipboard`: it trims one
+trailing newline, and `--clear-clipboard` empties the clipboard afterwards
+unless something new was copied meanwhile. Every `set` then opens the
+stored value again and compares its hash with what was sent; `ok` means that
+read-back matched. `get` refuses a stored empty value rather than handing it
+to `secrets run` as an empty variable; `secrets doctor` lists such keys.
 
 `set` reads the value from stdin rather than argv, so it never shows up
 in `ps` the way a literal `secrets set KEY value` would. Note that a
