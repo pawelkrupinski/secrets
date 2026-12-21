@@ -69,6 +69,17 @@ descendants), for as long as that process stays alive.
   `locked` — it has to complete its own Touch ID prompt. Running `secrets
   unlock` from a bare terminal (no Claude ancestor) pins to that shell
   instead, so manual use works the same way.
+- **Detached processes keep their session**: a process started from a
+  Claude Code session and then detached from it (`cmd &` from a shell that
+  exits, so launchd adopts it) has no Claude ancestor left. When the walk up
+  its parents ends at launchd without finding one, the daemon reads the
+  caller's inherited `CLAUDE_PID` (its initial environment, same uid only)
+  and anchors to that process if it is alive, has the daemon's uid, is a
+  Claude Code executable and started before the caller (a pid recycled after
+  the caller started never matches). A Claude ancestor always wins over the
+  environment. Otherwise the caller pins to its own parent, as before (the
+  ssh agent: its outermost shell). The
+  daemon log records each time it used or ignored `CLAUDE_PID`.
 - **Namespace pinning**: unlocking is per (session anchor, namespace) —
   unlocking `movies` for a session never authorizes `bitcashier` for that
   same session. Each app/project gets its own Touch ID grant.
@@ -115,6 +126,11 @@ descendants), for as long as that process stays alive.
   namespace the task needs, and `lock` when it's done. It also doesn't protect
   against another process that has already compromised the same macOS
   user account and can inject itself as a child of the trusted pid.
+  **Accepted cost of the detached-process rule**: any process of the same
+  macOS user can set `CLAUDE_PID` to the pid of a live Claude Code session
+  and read a namespace that session has unlocked, without a prompt, for as
+  long as it stays unlocked (the ssh agent follows the same rule, so it can
+  also sign with the session's ssh keys). `lock` ends the window.
 
 ## Setup
 

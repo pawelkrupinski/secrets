@@ -16,6 +16,42 @@ struct SessionAnchor: Hashable {
     let startTime: UInt64
 }
 
+/// What the kernel says about one process, as the anchor decision needs it.
+struct ProcessFacts: Equatable {
+    let pid: pid_t
+    let parentPID: pid_t
+    let uid: uid_t
+    let path: String
+    let startSeconds: UInt64
+    let startMicroseconds: UInt64
+
+    var anchor: SessionAnchor { SessionAnchor(pid: pid, path: path, startTime: startSeconds) }
+
+    func startedBefore(_ other: ProcessFacts) -> Bool {
+        (startSeconds, startMicroseconds) < (other.startSeconds, other.startMicroseconds)
+    }
+}
+
+/// One walk up a caller's parent chain.
+struct AncestryWalk: Equatable {
+    var claudeAncestor: SessionAnchor?
+    var immediateParent: SessionAnchor?
+    var outermostShell: SessionAnchor?
+    var endedAtLaunchd = false
+}
+
+enum AnchorSource: Equatable {
+    case claudeAncestor
+    case environmentClaudePID
+    case environmentRejected(String)
+    case fallback
+}
+
+struct AnchorDecision: Equatable {
+    let anchor: SessionAnchor?
+    let source: AnchorSource
+}
+
 enum ProcessAncestry {
     /// The macOS peer-credentials sockopt for AF_UNIX sockets: gives the pid of
     /// whatever process is on the other end of an accepted connection.
@@ -44,10 +80,6 @@ enum ProcessAncestry {
         return result == size ? info : nil
     }
 
-    static func parentPID(of pid: pid_t) -> pid_t? {
-        bsdInfo(of: pid).map { pid_t(bitPattern: $0.pbi_ppid) }
-    }
-
     /// Whole seconds since the epoch at which the process started, as the
     /// kernel records it — stable for the life of the process, different for
     /// any later process that reuses its pid.
@@ -56,8 +88,15 @@ enum ProcessAncestry {
     }
 
     private static func anchor(for pid: pid_t) -> SessionAnchor? {
-        guard let path = executablePath(of: pid), let start = startTime(of: pid) else { return nil }
-        return SessionAnchor(pid: pid, path: path, startTime: start)
+        liveFacts(of: pid).map(\.anchor)
+    }
+
+    /// The kernel's view of one live process, read in one place so the anchor
+    /// decision below can be a pure function over injected facts.
+    static func liveFacts(of pid: pid_t) -> ProcessFacts? {
+        guard let info = bsdInfo(of: pid), let path = executablePath(of: pid) else { return nil }
+        return ProcessFacts(pid: pid, parentPID: pid_t(bitPattern: info.pbi_ppid), uid: info.pbi_uid, path: path,
+                            startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec)
     }
 
     /// Claude Code's actual running binary is a versioned file under
@@ -65,7 +104,7 @@ enum ProcessAncestry {
     /// version string, e.g. "2.1.278") — the "claude" you invoke is a
     /// launcher shim, not the process itself. So match either a literal
     /// `claude` executable name, or that versions-directory shape.
-    private static func looksLikeClaudeCode(_ path: String) -> Bool {
+    static func looksLikeClaudeCode(_ path: String) -> Bool {
         if (path as NSString).lastPathComponent == "claude" { return true }
         let components = path.split(separator: "/")
         guard components.count >= 3 else { return false }
@@ -73,62 +112,132 @@ enum ProcessAncestry {
             && components[components.count - 3] == "claude"
     }
 
-    /// Walks up the caller's parent chain looking for a Claude Code process
-    /// (any session, terminal-launched or IDE-embedded). Falls back to the
-    /// immediate parent — typically the login shell — when no such ancestor
-    /// exists within range, so running the CLI from a bare terminal still
-    /// pins to *that* shell rather than being rejected outright.
-    static func sessionAnchor(forPeerPID peerPID: pid_t, maxDepth: Int = 24) -> SessionAnchor? {
-        var pid = peerPID
-        var fallback: SessionAnchor?
-        for _ in 0..<maxDepth {
-            guard let parent = parentPID(of: pid), parent > 1 else { break }
-            guard let candidate = anchor(for: parent) else { break }
-            if fallback == nil {
-                fallback = candidate
-            }
-            if looksLikeClaudeCode(candidate.path) {
-                return candidate
-            }
-            pid = parent
-        }
-        return fallback
-    }
-
     private static let shells: Set<String> = ["zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh"]
 
-    /// The anchor for ssh-agent requests. Inside Claude Code it is the same as
-    /// `sessionAnchor`. Outside, the immediate parent would be the wrong pin:
-    /// ssh's parent is often git, or the outer ssh of a ProxyJump, which die
-    /// within seconds -- so every `git push` would ask for Touch ID again.
-    /// Instead the pin is the OUTERMOST shell above the caller: the terminal
-    /// tab's login shell, so one unlock covers everything started from that
-    /// tab and ends when the tab closes. With no shell above (a launchd job),
-    /// it falls back to `sessionAnchor`'s immediate parent.
-    static func terminalSessionAnchor(forPeerPID peerPID: pid_t, maxDepth: Int = 24) -> SessionAnchor? {
+    /// Walks up the caller's parent chain once, recording the first Claude
+    /// Code ancestor, the immediate parent, the outermost shell below that
+    /// Claude ancestor (or below launchd), and whether the chain ended at
+    /// launchd (pid 1) rather than at an unreadable process or the depth cap.
+    static func walk(fromPeerPID peerPID: pid_t, maxDepth: Int = 24,
+                     facts: (pid_t) -> ProcessFacts?) -> AncestryWalk {
+        var result = AncestryWalk()
         var pid = peerPID
-        var outermostShell: SessionAnchor?
         for _ in 0..<maxDepth {
-            guard let parent = parentPID(of: pid), parent > 1, let candidate = anchor(for: parent) else { break }
-            if looksLikeClaudeCode(candidate.path) { return candidate }
-            if shells.contains((candidate.path as NSString).lastPathComponent) { outermostShell = candidate }
+            guard let parent = facts(pid)?.parentPID else { return result }
+            if parent == 1 {
+                result.endedAtLaunchd = true
+                return result
+            }
+            guard parent > 1, let candidate = facts(parent) else { return result }
+            if result.immediateParent == nil { result.immediateParent = candidate.anchor }
+            if looksLikeClaudeCode(candidate.path) {
+                result.claudeAncestor = candidate.anchor
+                return result
+            }
+            if shells.contains((candidate.path as NSString).lastPathComponent) { result.outermostShell = candidate.anchor }
             pid = parent
         }
-        return outermostShell ?? sessionAnchor(forPeerPID: peerPID, maxDepth: maxDepth)
+        return result
     }
 
-    /// The process's argv joined with spaces (KERN_PROCARGS2), for the Touch
-    /// ID prompt: "ssh git@github.com git-receive-pack ..." tells the user what
-    /// they are approving far better than a pid. Capped, control characters
-    /// dropped, since it is shown in a system dialog.
-    static func commandLine(of pid: pid_t) -> String? {
+    /// The anchor for a request, given its walk. A Claude Code ancestor always
+    /// wins. When the walk ended at launchd without one -- a process detached
+    /// from its Claude Code session (`cmd &` from a shell that then exited) --
+    /// the caller's inherited `CLAUDE_PID` names the session, accepted only if
+    /// the caller and that process share the daemon's uid, that process is
+    /// alive and is a Claude Code executable, and it started BEFORE the caller:
+    /// a pid recycled by a newer process after the caller started never
+    /// matches, and the anchor (pid, path, start time) is the same identity
+    /// the daemon keys unlocks on, so a recycled pid is a different anchor.
+    /// Otherwise the given fallback (which then prompts on its own).
+    static func decide(walk: AncestryWalk, fallback: SessionAnchor?, caller: ProcessFacts?,
+                       environmentClaudePID: pid_t?, daemonUID: uid_t,
+                       facts: (pid_t) -> ProcessFacts?) -> AnchorDecision {
+        if let claude = walk.claudeAncestor { return AnchorDecision(anchor: claude, source: .claudeAncestor) }
+        guard walk.endedAtLaunchd, let claudePID = environmentClaudePID else {
+            return AnchorDecision(anchor: fallback, source: .fallback)
+        }
+        func rejected(_ reason: String) -> AnchorDecision {
+            AnchorDecision(anchor: fallback, source: .environmentRejected(reason))
+        }
+        guard let caller else { return rejected("caller gone") }
+        guard caller.uid == daemonUID else { return rejected("caller uid \(caller.uid) is not the daemon's") }
+        guard claudePID > 1, let claude = facts(claudePID) else { return rejected("CLAUDE_PID \(claudePID) not alive") }
+        guard claude.uid == daemonUID else { return rejected("CLAUDE_PID \(claudePID) uid \(claude.uid) is not the daemon's") }
+        guard looksLikeClaudeCode(claude.path) else { return rejected("CLAUDE_PID \(claudePID) is not Claude Code") }
+        guard claude.startedBefore(caller) else { return rejected("CLAUDE_PID \(claudePID) started after the caller") }
+        return AnchorDecision(anchor: claude.anchor, source: .environmentClaudePID)
+    }
+
+    /// Anchors a socket request: the first Claude Code ancestor, else (when
+    /// detached) the session named by the caller's `CLAUDE_PID`, else the
+    /// immediate parent -- typically the login shell -- so running the CLI
+    /// from a bare terminal still pins to *that* shell rather than being
+    /// rejected outright.
+    static func sessionAnchor(forPeerPID peerPID: pid_t) -> SessionAnchor? {
+        let walk = walk(fromPeerPID: peerPID, facts: liveFacts)
+        return resolve(peerPID: peerPID, walk: walk, fallback: walk.immediateParent)
+    }
+
+    /// The anchor for ssh-agent requests. Inside Claude Code (or detached from
+    /// it) it is the same as `sessionAnchor`. Outside, the immediate parent
+    /// would be the wrong pin: ssh's parent is often git, or the outer ssh of
+    /// a ProxyJump, which die within seconds -- so every `git push` would ask
+    /// for Touch ID again. Instead the pin is the OUTERMOST shell above the
+    /// caller: the terminal tab's login shell, so one unlock covers everything
+    /// started from that tab and ends when the tab closes. With no shell above
+    /// (a launchd job), it falls back to the immediate parent.
+    static func terminalSessionAnchor(forPeerPID peerPID: pid_t) -> SessionAnchor? {
+        let walk = walk(fromPeerPID: peerPID, facts: liveFacts)
+        return resolve(peerPID: peerPID, walk: walk, fallback: walk.outermostShell ?? walk.immediateParent)
+    }
+
+    private static func resolve(peerPID: pid_t, walk: AncestryWalk, fallback: SessionAnchor?) -> SessionAnchor? {
+        // The environment is read only when it can matter: detached, no Claude ancestor.
+        let readsEnvironment = walk.claudeAncestor == nil && walk.endedAtLaunchd
+        let caller = readsEnvironment ? liveFacts(of: peerPID) : nil
+        let claudePID = readsEnvironment && caller?.uid == getuid() ? environmentClaudePID(of: peerPID) : nil
+        let decision = decide(walk: walk, fallback: fallback, caller: caller, environmentClaudePID: claudePID,
+                              daemonUID: getuid(), facts: liveFacts)
+        switch decision.source {
+        case .environmentClaudePID:
+            log("anchored detached pid \(peerPID) to Claude Code pid \(decision.anchor?.pid ?? 0) via CLAUDE_PID")
+        case .environmentRejected(let reason):
+            log("ignored CLAUDE_PID of detached pid \(peerPID): \(reason); anchored to its own parent chain")
+        case .claudeAncestor, .fallback:
+            break
+        }
+        return decision.anchor
+    }
+
+    /// `CLAUDE_PID` from the process's initial environment (KERN_PROCARGS2).
+    static func environmentClaudePID(of pid: pid_t) -> pid_t? {
+        guard let procArgs = procArgs(of: pid) else { return nil }
+        return claudePID(inEnvironment: environment(fromProcArgs: procArgs))
+    }
+
+    static func claudePID(inEnvironment environment: [String]) -> pid_t? {
+        let prefix = "CLAUDE_PID="
+        guard let entry = environment.first(where: { $0.hasPrefix(prefix) }) else { return nil }
+        return pid_t(entry.dropFirst(prefix.count))
+    }
+
+    private static func procArgs(of pid: pid_t) -> [UInt8]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
         var buffer = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return nil }
+        return Array(buffer[0..<size])
+    }
+
+    /// KERN_PROCARGS2 layout: argc, executable path, NUL padding, argc
+    /// NUL-terminated args, then NUL-terminated `KEY=value` environment
+    /// strings up to an empty string (or the end of the buffer).
+    static func arguments(fromProcArgs buffer: [UInt8]) -> (arguments: [String], end: Int) {
+        let size = buffer.count
+        guard size > 4 else { return ([], size) }
         let argc = Int(buffer[0]) | Int(buffer[1]) << 8 | Int(buffer[2]) << 16 | Int(buffer[3]) << 24
-        // layout: argc, executable path, NUL padding, then argc NUL-terminated args
         var index = 4
         while index < size, buffer[index] != 0 { index += 1 }
         while index < size, buffer[index] == 0 { index += 1 }
@@ -139,6 +248,28 @@ enum ProcessAncestry {
             args.append(String(decoding: buffer[start..<index], as: UTF8.self))
             index += 1
         }
+        return (args, index)
+    }
+
+    static func environment(fromProcArgs buffer: [UInt8]) -> [String] {
+        var index = arguments(fromProcArgs: buffer).end
+        var environment: [String] = []
+        while index < buffer.count, buffer[index] != 0 {
+            let start = index
+            while index < buffer.count, buffer[index] != 0 { index += 1 }
+            environment.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            index += 1
+        }
+        return environment
+    }
+
+    /// The process's argv joined with spaces (KERN_PROCARGS2), for the Touch
+    /// ID prompt: "ssh git@github.com git-receive-pack ..." tells the user what
+    /// they are approving far better than a pid. Capped, control characters
+    /// dropped, since it is shown in a system dialog.
+    static func commandLine(of pid: pid_t) -> String? {
+        guard let procArgs = procArgs(of: pid) else { return nil }
+        var args = arguments(fromProcArgs: procArgs).arguments
         guard !args.isEmpty else { return nil }
         args[0] = (args[0] as NSString).lastPathComponent
         let joined = sanitizedForTerminal(args.joined(separator: " "))
