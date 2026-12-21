@@ -25,8 +25,8 @@ final class SessionAnchorTests: XCTestCase {
         let subshell = process(200, parent: 1, path: "/bin/bash", started: 1_999)
         let facts = table([callerFacts, subshell] + (claude.map { [$0] } ?? []))
         let walk = ProcessAncestry.walk(fromPeerPID: 300, facts: facts)
-        return ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent, caller: facts(300),
-                                      environmentClaudePID: claudePID, daemonUID: daemonUID, facts: facts)
+        return ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent, environmentClaudePID: claudePID,
+                                      daemonUID: daemonUID, facts: facts)
     }
 
     func testDetachedCallerWithAValidClaudePIDIsAnchoredToThatSession() {
@@ -73,7 +73,7 @@ final class SessionAnchorTests: XCTestCase {
         let facts = table([process(300, parent: 200, path: "/usr/local/bin/secrets", started: 2_000),
                            process(200, parent: 1, path: "/bin/bash", started: 1_999)])
         let walk = ProcessAncestry.walk(fromPeerPID: 300, facts: facts)
-        let decision = ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent, caller: facts(300),
+        let decision = ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent,
                                               environmentClaudePID: nil, daemonUID: daemonUID, facts: facts)
         XCTAssertEqual(decision.source, .fallback)
         XCTAssertEqual(decision.anchor?.pid, 200)
@@ -88,7 +88,7 @@ final class SessionAnchorTests: XCTestCase {
                            ownSession, otherSession,
                            process(50, parent: 1, path: "/usr/bin/login", started: 10)])
         let walk = ProcessAncestry.walk(fromPeerPID: 300, facts: facts)
-        let decision = ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent, caller: facts(300),
+        let decision = ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent,
                                               environmentClaudePID: 110, daemonUID: daemonUID, facts: facts)
         XCTAssertEqual(decision.source, .claudeAncestor)
         XCTAssertEqual(decision.anchor, ownSession.anchor)
@@ -101,7 +101,7 @@ final class SessionAnchorTests: XCTestCase {
                            process(200, parent: 150, path: "/bin/bash", started: 1_999), claude])
         let walk = ProcessAncestry.walk(fromPeerPID: 300, facts: facts)
         XCTAssertFalse(walk.endedAtLaunchd)
-        let decision = ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent, caller: facts(300),
+        let decision = ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent,
                                               environmentClaudePID: 100, daemonUID: daemonUID, facts: facts)
         XCTAssertEqual(decision.source, .fallback)
         XCTAssertEqual(decision.anchor?.pid, 200)
@@ -119,5 +119,21 @@ final class SessionAnchorTests: XCTestCase {
         XCTAssertEqual(ProcessAncestry.claudePID(inEnvironment: environment), 4242)
         XCTAssertNil(ProcessAncestry.claudePID(inEnvironment: ["CLAUDE_PID=x"]))
         XCTAssertNil(ProcessAncestry.claudePID(inEnvironment: ["NOT_CLAUDE_PID=1"]))
+    }
+
+    /// Read once: the walk reads each process on the chain once, and keeps the
+    /// caller's own facts so the decision does not read the caller again.
+    func testTheWalkReadsEachProcessOnceAndKeepsTheCaller() {
+        let caller = process(300, parent: 200, path: "/usr/local/bin/secrets", started: 2_000)
+        let known = table([caller, process(200, parent: 150, path: "/bin/zsh", started: 1_999),
+                           process(150, parent: 1, path: "/bin/bash", started: 1_500)])
+        var reads: [pid_t: Int] = [:]
+        let walk = ProcessAncestry.walk(fromPeerPID: 300) { pid in
+            reads[pid, default: 0] += 1
+            return known(pid)
+        }
+        XCTAssertTrue(walk.endedAtLaunchd)
+        XCTAssertEqual(reads, [300: 1, 200: 1, 150: 1])
+        XCTAssertEqual(walk.caller, caller)
     }
 }

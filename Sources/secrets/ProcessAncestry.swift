@@ -34,6 +34,8 @@ struct ProcessFacts: Equatable {
 
 /// One walk up a caller's parent chain.
 struct AncestryWalk: Equatable {
+    /// The caller itself, as read at the start of the walk.
+    var caller: ProcessFacts?
     var claudeAncestor: SessionAnchor?
     var immediateParent: SessionAnchor?
     var outermostShell: SessionAnchor?
@@ -87,10 +89,6 @@ enum ProcessAncestry {
         bsdInfo(of: pid).map { $0.pbi_start_tvsec }
     }
 
-    private static func anchor(for pid: pid_t) -> SessionAnchor? {
-        liveFacts(of: pid).map(\.anchor)
-    }
-
     /// The kernel's view of one live process, read in one place so the anchor
     /// decision below can be a pure function over injected facts.
     static func liveFacts(of pid: pid_t) -> ProcessFacts? {
@@ -118,12 +116,13 @@ enum ProcessAncestry {
     /// Code ancestor, the immediate parent, the outermost shell below that
     /// Claude ancestor (or below launchd), and whether the chain ended at
     /// launchd (pid 1) rather than at an unreadable process or the depth cap.
+    /// Each process on the chain is read once, the caller included.
     static func walk(fromPeerPID peerPID: pid_t, maxDepth: Int = 24,
                      facts: (pid_t) -> ProcessFacts?) -> AncestryWalk {
-        var result = AncestryWalk()
-        var pid = peerPID
+        var result = AncestryWalk(caller: facts(peerPID))
+        guard var current = result.caller else { return result }
         for _ in 0..<maxDepth {
-            guard let parent = facts(pid)?.parentPID else { return result }
+            let parent = current.parentPID
             if parent == 1 {
                 result.endedAtLaunchd = true
                 return result
@@ -135,7 +134,7 @@ enum ProcessAncestry {
                 return result
             }
             if shells.contains((candidate.path as NSString).lastPathComponent) { result.outermostShell = candidate.anchor }
-            pid = parent
+            current = candidate
         }
         return result
     }
@@ -150,8 +149,7 @@ enum ProcessAncestry {
     /// matches, and the anchor (pid, path, start time) is the same identity
     /// the daemon keys unlocks on, so a recycled pid is a different anchor.
     /// Otherwise the given fallback (which then prompts on its own).
-    static func decide(walk: AncestryWalk, fallback: SessionAnchor?, caller: ProcessFacts?,
-                       environmentClaudePID: pid_t?, daemonUID: uid_t,
+    static func decide(walk: AncestryWalk, fallback: SessionAnchor?, environmentClaudePID: pid_t?, daemonUID: uid_t,
                        facts: (pid_t) -> ProcessFacts?) -> AnchorDecision {
         if let claude = walk.claudeAncestor { return AnchorDecision(anchor: claude, source: .claudeAncestor) }
         guard walk.endedAtLaunchd, let claudePID = environmentClaudePID else {
@@ -160,7 +158,7 @@ enum ProcessAncestry {
         func rejected(_ reason: String) -> AnchorDecision {
             AnchorDecision(anchor: fallback, source: .environmentRejected(reason))
         }
-        guard let caller else { return rejected("caller gone") }
+        guard let caller = walk.caller else { return rejected("caller gone") }
         guard caller.uid == daemonUID else { return rejected("caller uid \(caller.uid) is not the daemon's") }
         guard claudePID > 1, let claude = facts(claudePID) else { return rejected("CLAUDE_PID \(claudePID) not alive") }
         guard claude.uid == daemonUID else { return rejected("CLAUDE_PID \(claudePID) uid \(claude.uid) is not the daemon's") }
@@ -195,10 +193,10 @@ enum ProcessAncestry {
     private static func resolve(peerPID: pid_t, walk: AncestryWalk, fallback: SessionAnchor?) -> SessionAnchor? {
         // The environment is read only when it can matter: detached, no Claude ancestor.
         let readsEnvironment = walk.claudeAncestor == nil && walk.endedAtLaunchd
-        let caller = readsEnvironment ? liveFacts(of: peerPID) : nil
-        let claudePID = readsEnvironment && caller?.uid == getuid() ? environmentClaudePID(of: peerPID) : nil
-        let decision = decide(walk: walk, fallback: fallback, caller: caller, environmentClaudePID: claudePID,
-                              daemonUID: getuid(), facts: liveFacts)
+        let daemonUID = getuid()
+        let claudePID = readsEnvironment && walk.caller?.uid == daemonUID ? environmentClaudePID(of: peerPID) : nil
+        let decision = decide(walk: walk, fallback: fallback, environmentClaudePID: claudePID,
+                              daemonUID: daemonUID, facts: liveFacts)
         switch decision.source {
         case .environmentClaudePID:
             log("anchored detached pid \(peerPID) to Claude Code pid \(decision.anchor?.pid ?? 0) via CLAUDE_PID")
