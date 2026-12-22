@@ -53,9 +53,33 @@ enum AnchorSource: Equatable {
     case fallback
 }
 
+extension AnchorSource {
+    /// How the anchor was reached, as the daemon log names it: a Claude Code
+    /// ancestor, a detached caller's accepted `CLAUDE_PID`, or the caller's
+    /// own parent chain (no Claude session; its unlock is that parent's own
+    /// Touch ID prompt).
+    var logName: String {
+        switch self {
+        case .claudeAncestor: return "ancestry"
+        case .environmentClaudePID: return "CLAUDE_PID"
+        case .environmentRejected, .fallback: return "parent"
+        }
+    }
+}
+
 struct AnchorDecision: Equatable {
     let anchor: SessionAnchor?
     let source: AnchorSource
+}
+
+/// The process on the other end of a socket request, as read once at the
+/// start of the request, and the anchor it was given.
+struct Caller: Equatable {
+    let pid: pid_t
+    /// The caller's executable; nil when it could not be read (it exited).
+    let path: String?
+    let decision: AnchorDecision
+    var anchor: SessionAnchor? { decision.anchor }
 }
 
 enum ProcessAncestry {
@@ -176,14 +200,15 @@ enum ProcessAncestry {
         return AnchorDecision(anchor: claude.anchor, source: .environmentClaudePID)
     }
 
-    /// Anchors a socket request: the first Claude Code ancestor, else (when
+    /// The caller of a socket request and its anchor: the first Claude Code ancestor, else (when
     /// detached) the session named by the caller's `CLAUDE_PID`, else the
     /// immediate parent -- typically the login shell -- so running the CLI
     /// from a bare terminal still pins to *that* shell rather than being
     /// rejected outright.
-    static func sessionAnchor(forPeerPID peerPID: pid_t) -> SessionAnchor? {
+    static func sessionCaller(forPeerPID peerPID: pid_t) -> Caller {
         let walk = walk(fromPeerPID: peerPID, facts: liveFacts)
-        return resolve(peerPID: peerPID, walk: walk, fallback: walk.immediateParent)
+        let decision = resolve(peerPID: peerPID, walk: walk, fallback: walk.immediateParent)
+        return Caller(pid: peerPID, path: walk.caller?.path, decision: decision)
     }
 
     /// The anchor for ssh-agent requests. Inside Claude Code (or detached from
@@ -196,10 +221,10 @@ enum ProcessAncestry {
     /// (a launchd job), it falls back to the immediate parent.
     static func terminalSessionAnchor(forPeerPID peerPID: pid_t) -> SessionAnchor? {
         let walk = walk(fromPeerPID: peerPID, facts: liveFacts)
-        return resolve(peerPID: peerPID, walk: walk, fallback: walk.outermostShell ?? walk.immediateParent)
+        return resolve(peerPID: peerPID, walk: walk, fallback: walk.outermostShell ?? walk.immediateParent).anchor
     }
 
-    private static func resolve(peerPID: pid_t, walk: AncestryWalk, fallback: SessionAnchor?) -> SessionAnchor? {
+    private static func resolve(peerPID: pid_t, walk: AncestryWalk, fallback: SessionAnchor?) -> AnchorDecision {
         // The environment is read only when it can matter: detached, no Claude ancestor.
         let readsEnvironment = walk.claudeAncestor == nil && walk.endedAtLaunchd
         let daemonUID = getuid()
@@ -214,7 +239,7 @@ enum ProcessAncestry {
         case .claudeAncestor, .fallback:
             break
         }
-        return decision.anchor
+        return decision
     }
 
     /// `CLAUDE_PID` from the process's initial environment (KERN_PROCARGS2).

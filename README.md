@@ -84,6 +84,23 @@ descendants), for as long as that process stays alive.
   environment. Otherwise the caller pins to its own parent, as before (the
   ssh agent: its outermost shell). The
   daemon log records each time it used or ignored `CLAUDE_PID`.
+- **Every value read is logged**: each `get` (so each key `secrets run`
+  injects) writes one daemon-log line, served or not, naming the value, the
+  caller's pid and executable, the anchor's pid and how it was reached
+  (`ancestry`: a Claude Code ancestor; `CLAUDE_PID`: a detached caller's
+  accepted session; `parent`: the caller's own parent chain). Never the value,
+  its length or a hash of it:
+
+  ```
+  [2026-01-01T12:00:00Z] read served: movies/EXAMPLE_KEY (untagged) for pid 4242 (/usr/local/bin/secrets), anchor pid 100 via CLAUDE_PID
+  [2026-01-01T12:00:00Z] read refused: movies/EXAMPLE_KEY env=production for pid 4242 (/usr/local/bin/secrets), anchor pid 200 via parent: locked — run `secrets unlock movies`
+  [2026-01-01T12:00:00Z] read failed: movies/MISSING_KEY (untagged) for pid 4242 (/usr/local/bin/secrets), anchor pid 100 via ancestry: <the vault's error>
+  ```
+
+  `refused` is a request stopped before the vault (locked, an invalid name,
+  the sign-only `ssh` namespace); `failed` is one past the unlock that the
+  vault could not answer (no such key or variant). A caller that exited
+  before it was read shows `(exited)`; one with no anchor, `anchor none`.
 - **Namespace pinning**: unlocking is per (session anchor, namespace) —
   unlocking `movies` for a session never authorizes `bitcashier` for that
   same session. Each app/project gets its own Touch ID grant.
@@ -117,7 +134,7 @@ descendants), for as long as that process stays alive.
   stripped of them on output, so nothing stored can drive the terminal
   that `list` prints to (escape-sequence injection); the socket is created
   under a `077` umask (never briefly world-connectable), in a `0700`
-  directory, and the daemon log — key names and requester pids only, never
+  directory, and the daemon log — key names, requester pids and executables only, never
   values — is `0600`.
 - **What this does *not* protect against**: anything already running
   inside the trusted process's own descendants during the unlocked window
@@ -145,7 +162,8 @@ cd ~/projects/secrets
 ./scripts/install.sh
 ```
 
-`swift test` runs the vault logic (sealing, set/get, input reading, doctor)
+`swift test` runs the vault logic (sealing, set/get, input reading, doctor,
+the value-read log lines)
 against a software P-256 key and an in-memory item store, never the real
 Keychain or Secure Enclave.
 

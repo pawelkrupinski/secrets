@@ -55,6 +55,28 @@ private func invalidName(in request: Request) -> String? {
 /// for git/ssh. `secrets unlock ssh` still unlocks ssh on its own.
 let namespacesThatAlsoUnlockSSH: Set<String> = ["bitcashier", "movies"]
 
+/// One daemon log line per `get` -- the only op that hands a value out (`secrets
+/// get`, and `secrets run` once per key): which value, who asked, how that
+/// caller was anchored, and whether it was served. Built from the request and
+/// the response's verdict only, never from `response.value`, so no part of a
+/// value (nor its length) can reach the log.
+enum ValueReadLog {
+    static func line(request: Request, caller: Caller, response: Response) -> String {
+        let namespace = request.namespace ?? "?"
+        let key = request.key ?? "?"
+        let name = sanitizedForTerminal("\(namespace)/\(key) \(TaggedSecrets.canonicalLabel(request.tags ?? [:]))")
+        let anchor = caller.anchor.map { "pid \($0.pid)" } ?? "none"
+        let who = "pid \(caller.pid) (\(caller.path ?? "exited")), anchor \(anchor) via \(caller.decision.source.logName)"
+        if response.ok { return "read served: \(name) for \(who)" }
+        // Past the unlock check (`locked: false`) the vault itself failed.
+        let verdict = response.locked == false ? "failed" : "refused"
+        return "read \(verdict): \(name) for \(who): \(sanitizedForTerminal(response.error ?? "unknown"))"
+    }
+}
+
+/// One Touch ID (or password) prompt: true when approved, else why not.
+typealias Authenticator = (_ reason: String, _ namespace: String) -> (Bool, String?)
+
 final class Daemon {
     private var authorizedNamespaces: [SessionAnchor: Set<String>] = [:]
     private let queue = DispatchQueue(label: "dev.pawel.secrets.daemon")
@@ -63,9 +85,33 @@ final class Daemon {
     /// dialogs — an easy way to tire a user into approving the wrong one, and
     /// each one pins a handler thread for as long as the prompt stays open.
     private let unlockGate = DispatchSemaphore(value: 1)
+    private let store: SecretItemStore
+    private let authenticate: Authenticator
+    private let identify: (pid_t) -> Caller
+    private let writeLog: (String) -> Void
+
+    init(store: SecretItemStore = KeychainStore(),
+         authenticate: @escaping Authenticator = Daemon.touchID,
+         identify: @escaping (pid_t) -> Caller = ProcessAncestry.sessionCaller,
+         log writeLog: @escaping (String) -> Void = { log($0) }) {
+        self.store = store
+        self.authenticate = authenticate
+        self.identify = identify
+        self.writeLog = writeLog
+    }
 
     func handle(_ request: Request, peerPID: pid_t) -> Response {
-        let anchor = ProcessAncestry.sessionAnchor(forPeerPID: peerPID)
+        let caller = identify(peerPID)
+        let response = dispatch(request, caller: caller)
+        if request.op == "get" {
+            writeLog(ValueReadLog.line(request: request, caller: caller, response: response))
+        }
+        return response
+    }
+
+    private func dispatch(_ request: Request, caller: Caller) -> Response {
+        let anchor = caller.anchor
+        let peerPID = caller.pid
 
         if let problem = invalidName(in: request) {
             return Response(ok: false, value: nil, keys: nil, locked: nil, error: problem)
@@ -87,7 +133,7 @@ final class Daemon {
             return requireUnlocked(anchor, namespace: SSHAgent.namespace) { _ in
                 do {
                     let identity = try SSHAgent.generate(label: label)
-                    log("ssh-keygen: created Secure Enclave key '\(label)'")
+                    writeLog("ssh-keygen: created Secure Enclave key '\(label)'")
                     return Response(ok: true, value: identity.authorizedKeysLine, keys: nil, locked: false, error: nil)
                 } catch {
                     return Response(ok: false, value: nil, keys: nil, locked: false, error: "\(error)")
@@ -101,8 +147,7 @@ final class Daemon {
                 return Response(ok: false, value: nil, keys: nil, locked: nil, error: "another prompt is already open")
             }
             defer { unlockGate.signal() }
-            let (approved, why) = authenticate(reason: "Encrypt every secrets-vault value with this Mac's Secure Enclave key",
-                                               namespace: "(all)")
+            let (approved, why) = authenticate("Encrypt every secrets-vault value with this Mac's Secure Enclave key", "(all)")
             guard approved else { return Response(ok: false, value: nil, keys: nil, locked: nil, error: why ?? "not approved") }
             do {
                 var lines: [String] = []
@@ -110,7 +155,7 @@ final class Daemon {
                     let result = try KeychainStore.sealPlainValues(namespace: namespace)
                     lines.append("\(namespace): sealed \(result.sealed), already sealed \(result.alreadySealed)")
                 }
-                log("seal-all: " + lines.joined(separator: "; "))
+                writeLog("seal-all: " + lines.joined(separator: "; "))
                 return Response(ok: true, value: nil, keys: lines, locked: nil, error: nil)
             } catch {
                 return Response(ok: false, value: nil, keys: nil, locked: nil, error: "\(error)")
@@ -136,7 +181,7 @@ final class Daemon {
                     authorizedNamespaces[anchor] = nil
                 }
             }
-            log("locked \(request.namespace ?? "(all namespaces)")")
+            writeLog("locked \(request.namespace ?? "(all namespaces)")")
             return Response(ok: true, value: nil, keys: nil, locked: true, error: nil)
 
         case "lock-all":
@@ -146,7 +191,7 @@ final class Daemon {
             // makes it a safe panic switch when something looks wrong and the
             // user isn't sitting in the session that holds the unlock.
             queue.sync { authorizedNamespaces.removeAll() }
-            log("lock-all: cleared every session's unlocks (requested by pid \(peerPID))")
+            writeLog("lock-all: cleared every session's unlocks (requested by pid \(peerPID))")
             return Response(ok: true, value: nil, keys: nil, locked: true, error: nil)
 
         case "status":
@@ -159,7 +204,7 @@ final class Daemon {
         case "get":
             return requireUnlocked(anchor, namespace: request.namespace) { namespace in
                 do {
-                    let value = try TaggedSecrets.get(namespace: namespace, key: request.key ?? "", tags: request.tags ?? [:])
+                    let value = try TaggedSecrets.get(namespace: namespace, key: request.key ?? "", tags: request.tags ?? [:], store: store)
                     return Response(ok: true, value: value, keys: nil, locked: false, error: nil)
                 } catch {
                     return Response(ok: false, value: nil, keys: nil, locked: false, error: "\(error)")
@@ -170,8 +215,8 @@ final class Daemon {
             return requireUnlocked(anchor, namespace: request.namespace) { namespace in
                 do {
                     let tags = request.tags ?? [:]
-                    try TaggedSecrets.set(namespace: namespace, key: request.key ?? "", tags: tags, value: request.value ?? "")
-                    log("set \(namespace)/\(request.key ?? "?") \(TaggedSecrets.canonicalLabel(tags))")
+                    try TaggedSecrets.set(namespace: namespace, key: request.key ?? "", tags: tags, value: request.value ?? "", store: store)
+                    writeLog("set \(namespace)/\(request.key ?? "?") \(TaggedSecrets.canonicalLabel(tags))")
                     return Response(ok: true, value: nil, keys: nil, locked: false, error: nil)
                 } catch {
                     return Response(ok: false, value: nil, keys: nil, locked: false, error: "\(error)")
@@ -181,8 +226,8 @@ final class Daemon {
         case "undo":
             return requireUnlocked(anchor, namespace: request.namespace) { namespace in
                 do {
-                    try TaggedSecrets.undo(namespace: namespace, key: request.key ?? "")
-                    log("undo \(namespace)/\(request.key ?? "?")")
+                    try TaggedSecrets.undo(namespace: namespace, key: request.key ?? "", store: store)
+                    writeLog("undo \(namespace)/\(request.key ?? "?")")
                     return Response(ok: true, value: nil, keys: nil, locked: false, error: nil)
                 } catch {
                     return Response(ok: false, value: nil, keys: nil, locked: false, error: "\(error)")
@@ -193,8 +238,8 @@ final class Daemon {
             return requireUnlocked(anchor, namespace: request.namespace) { namespace in
                 do {
                     let tags = request.tags ?? [:]
-                    try TaggedSecrets.delete(namespace: namespace, key: request.key ?? "", tags: tags)
-                    log("deleted \(namespace)/\(request.key ?? "?") \(TaggedSecrets.canonicalLabel(tags))")
+                    try TaggedSecrets.delete(namespace: namespace, key: request.key ?? "", tags: tags, store: store)
+                    writeLog("deleted \(namespace)/\(request.key ?? "?") \(TaggedSecrets.canonicalLabel(tags))")
                     return Response(ok: true, value: nil, keys: nil, locked: false, error: nil)
                 } catch {
                     return Response(ok: false, value: nil, keys: nil, locked: false, error: "\(error)")
@@ -206,14 +251,14 @@ final class Daemon {
                 do {
                     if let key = request.key {
                         var lines: [String] = []
-                        if let description = TaggedSecrets.getDescription(namespace: namespace, key: key) {
+                        if let description = TaggedSecrets.getDescription(namespace: namespace, key: key, store: store) {
                             lines.append("description: \(sanitizedForTerminal(description))")
                             // Backfill the comment attribute for keys described
                             // before descriptions lived there, so the whole-
                             // namespace `list` can show it without decrypting.
-                            try? KeychainStore.setComment(namespace: namespace, key: key, comment: description)
+                            try? store.setComment(namespace: namespace, key: key, comment: description)
                         }
-                        lines += try TaggedSecrets.listVariants(namespace: namespace, key: key)
+                        lines += try TaggedSecrets.listVariants(namespace: namespace, key: key, store: store)
                         return Response(ok: true, value: nil, keys: lines, locked: false, error: nil)
                     }
                     // Attributes only — never decrypts, so never prompts. Keys
@@ -234,17 +279,17 @@ final class Daemon {
         case "doctor":
             // Opens values but returns only key names and what is wrong.
             return requireUnlocked(anchor, namespace: request.namespace) { namespace in
-                let report = TaggedSecrets.doctor(namespace: namespace, keys: request.key.map { [$0] })
+                let report = TaggedSecrets.doctor(namespace: namespace, keys: request.key.map { [$0] }, store: store)
                 let broken = report.filter { $0.problem != nil }.map(\.key)
-                log("doctor \(namespace): \(report.count) checked, broken: \(broken.isEmpty ? "none" : broken.joined(separator: ", "))")
+                writeLog("doctor \(namespace): \(report.count) checked, broken: \(broken.isEmpty ? "none" : broken.joined(separator: ", "))")
                 return Response(ok: true, value: nil, keys: report.map(\.line), locked: false, error: nil, broken: broken)
             }
 
         case "describe":
             return requireUnlocked(anchor, namespace: request.namespace) { namespace in
                 do {
-                    try TaggedSecrets.setDescription(namespace: namespace, key: request.key ?? "", description: request.value ?? "")
-                    log("described \(namespace)/\(request.key ?? "?")")
+                    try TaggedSecrets.setDescription(namespace: namespace, key: request.key ?? "", description: request.value ?? "", store: store)
+                    writeLog("described \(namespace)/\(request.key ?? "?")")
                     return Response(ok: true, value: nil, keys: nil, locked: false, error: nil)
                 } catch {
                     return Response(ok: false, value: nil, keys: nil, locked: false, error: "\(error)")
@@ -294,15 +339,14 @@ final class Daemon {
         let displayPath = anchor.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         let alsoSSH = namespacesThatAlsoUnlockSSH.contains(namespace)
         let what = alsoSSH ? "'\(namespace)' and SSH" : "'\(namespace)'"
-        let (success, failureReason) = authenticate(reason: "Unlock \(what) for \(displayPath) (pid \(anchor.pid))",
-                                                    namespace: namespace)
+        let (success, failureReason) = authenticate("Unlock \(what) for \(displayPath) (pid \(anchor.pid))", namespace)
         if success {
             let granted: Set<String> = alsoSSH ? [namespace, SSHAgent.namespace] : [namespace]
             queue.sync { authorizedNamespaces[anchor, default: []].formUnion(granted) }
-            log("unlocked \(granted.sorted().joined(separator: "+")) for pid \(anchor.pid) (\(anchor.path))")
+            writeLog("unlocked \(granted.sorted().joined(separator: "+")) for pid \(anchor.pid) (\(anchor.path))")
             return Response(ok: true, value: nil, keys: nil, locked: false, error: nil)
         } else {
-            log("unlock of '\(namespace)' failed: \(failureReason ?? "unknown")")
+            writeLog("unlock of '\(namespace)' failed: \(failureReason ?? "unknown")")
             return Response(ok: false, value: nil, keys: nil, locked: true, error: failureReason ?? "authentication failed")
         }
     }
@@ -321,19 +365,19 @@ final class Daemon {
 
         let displayPath = anchor.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         let (success, failureReason) = authenticate(
-            reason: "Use \(purpose). Unlocks SSH for \(displayPath) (pid \(anchor.pid)) until it exits",
-            namespace: namespace)
+            "Use \(purpose). Unlocks SSH for \(displayPath) (pid \(anchor.pid)) until it exits", namespace)
         guard success else {
-            log("ssh unlock failed: \(failureReason ?? "unknown")")
+            writeLog("ssh unlock failed: \(failureReason ?? "unknown")")
             return false
         }
         queue.sync { _ = authorizedNamespaces[anchor, default: []].insert(namespace) }
-        log("unlocked namespace '\(namespace)' for pid \(anchor.pid) (\(anchor.path)) via ssh-agent")
+        writeLog("unlocked namespace '\(namespace)' for pid \(anchor.pid) (\(anchor.path)) via ssh-agent")
         return true
     }
 
-    /// One Touch ID (or password) prompt. Callers hold `unlockGate`.
-    private func authenticate(reason: String, namespace: String) -> (Bool, String?) {
+    /// The production `Authenticator`: one Touch ID (or password) prompt.
+    /// Callers hold `unlockGate`.
+    static func touchID(reason: String, namespace: String) -> (Bool, String?) {
         let context = LAContext()
         var policy: LAPolicy = .deviceOwnerAuthenticationWithBiometrics
         var evalError: NSError?
