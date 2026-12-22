@@ -122,7 +122,8 @@ descendants), for as long as that process stays alive.
   down. `secrets lock-all` clears every session's unlocks from anywhere
   (locking only removes access, so it's safe for any caller to have).
 - **Typed input is hidden**: `secrets set` reading from a terminal turns
-  off echo, so the value isn't on screen or in scrollback.
+  off echo, so the value isn't on screen or in scrollback. The clipboard
+  offer names the value's length only, never any of it.
 - **Daemon hardening against local misuse**: `SIGPIPE` is ignored (a client
   that disconnects before reading its reply used to kill the daemon and wipe
   every session's unlock — any local process could do that on purpose);
@@ -230,6 +231,7 @@ secrets delete movies MONGODB_URI environment=production app=web # removes just 
 secrets unlock movies                        # Touch ID prompt; authorizes this session for "movies" only
 secrets status                                # lists which namespaces are unlocked for this session
 secrets status movies                         # "locked" or "unlocked", for just that namespace
+secrets set movies TMDB_API_KEY                  # at a terminal: offers the clipboard (Enter takes it), else asks
 secrets set movies TMDB_API_KEY   <<< "abc123"   # value read from stdin
 secrets set movies TMDB_API_KEY --from-clipboard [--clear-clipboard]  # value from the clipboard
 secrets doctor movies [KEY]      # open every value, name the broken ones (never prints values)
@@ -241,6 +243,14 @@ secrets lock movies              # end authorization for just "movies"
 secrets lock                     # end authorization for every namespace (this session)
 secrets lock-all                 # panic switch: clear EVERY session's unlocks, from any terminal
 ```
+
+At a terminal, `set` first offers the clipboard when it holds text: "Use
+the value on the clipboard (N characters)? [Y/n]" -- Enter or `y` stores it,
+`n` asks for the value instead (input hidden, Enter ends it, so a
+multi-line value goes in by the clipboard or a pipe), anything else is asked
+again, and end of input (Ctrl-D) stores nothing. With an empty clipboard it
+asks for the value at once. A pipe or redirect is never asked anything: it
+is read to EOF as before.
 
 `set` refuses, exiting non-zero and storing nothing, when its input is empty
 or blank, not valid UTF-8, or fails mid-read — and when stdin is neither a

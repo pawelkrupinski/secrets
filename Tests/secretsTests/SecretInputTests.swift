@@ -47,6 +47,47 @@ final class SecretInputTests: XCTestCase {
         XCTAssertEqual(try SecretInput.fromStandardInput(fd: fds[0]), "piped-value")
     }
 
+    func testTheClipboardQuestionNamesTheLengthOnly() {
+        XCTAssertEqual(SecretInput.clipboardQuestion(length: 36), "Use the value on the clipboard (36 characters)? [Y/n] ")
+    }
+
+    func testEnterOrYesTakesTheClipboardNoTypesItAndAnythingElseAsksAgain() {
+        XCTAssertEqual(SecretInput.takesClipboard(answer: "\n"), true)
+        XCTAssertEqual(SecretInput.takesClipboard(answer: " Y\n"), true)
+        XCTAssertEqual(SecretInput.takesClipboard(answer: "yes"), true)
+        XCTAssertEqual(SecretInput.takesClipboard(answer: "n\n"), false)
+        XCTAssertEqual(SecretInput.takesClipboard(answer: "No"), false)
+        XCTAssertNil(SecretInput.takesClipboard(answer: "maybe"))
+    }
+
+    func testTheQuestionIsAskedAgainUntilAnswered() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&fds), 0)
+        let bytes = Array("maybe\nn\n".utf8)
+        XCTAssertEqual(write(fds[1], bytes, bytes.count), bytes.count)
+        close(fds[1])
+        defer { close(fds[0]) }
+        XCTAssertEqual(try SecretInput.askTakesClipboard(length: 5, fd: fds[0]), false)
+    }
+
+    /// A closed input never reads as Enter: it would store the clipboard nobody chose.
+    func testTheQuestionWithNoInputIsRefused() throws {
+        let fd = open("/dev/null", O_RDONLY)
+        defer { close(fd) }
+        XCTAssertThrowsError(try SecretInput.askTakesClipboard(length: 5, fd: fd))
+    }
+
+    /// A typed value ends at Enter: what follows the first newline is not part of it.
+    func testALineEndsAtTheFirstNewline() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&fds), 0)
+        let bytes = Array("typed-value\nnext\n".utf8)
+        XCTAssertEqual(write(fds[1], bytes, bytes.count), bytes.count)
+        close(fds[1])
+        defer { close(fds[0]) }
+        XCTAssertEqual(try SecretInput.value(from: SecretInput.readLine(fds[0])), "typed-value")
+    }
+
     func testClipboardText() throws {
         XCTAssertEqual(try SecretInput.fromClipboardText("copied-token\n"), "copied-token")
         XCTAssertThrowsError(try SecretInput.fromClipboardText(nil))

@@ -28,7 +28,9 @@ func printUsage() {
       lock-all                         panic switch: clear EVERY session's unlocks, from anywhere
       status [NAMESPACE]               show unlocked namespaces, or whether one is unlocked
       get NAMESPACE KEY [tag=value...] print the secret value for KEY (untagged, or the matching tagged variant)
-      set NAMESPACE KEY [tag=value...] store KEY, reading its value from stdin (refuses empty input)
+      set NAMESPACE KEY [tag=value...] store KEY: at a terminal, offers the clipboard's text first (Enter takes it),
+                                   else asks for the value (hidden, Enter ends it); otherwise reads stdin to EOF
+                                   (refuses empty input)
       set NAMESPACE KEY --from-clipboard [--clear-clipboard] [tag=value...]
                                        store KEY from the clipboard (works without a terminal, e.g. Claude Code's `!`)
       doctor NAMESPACE [KEY]           open every value (or KEY's) and name the broken ones, never printing values
@@ -170,6 +172,10 @@ case "set":
             if clearClipboard, !SecretInput.clearClipboard(ifUnchangedSince: clipboard.changeCount) {
                 FileHandle.standardError.write("note: the clipboard changed since it was read; left it alone\n".data(using: .utf8)!)
             }
+        } else if isatty(0) != 0, let clipboard = try? SecretInput.readClipboard(),
+            try SecretInput.askTakesClipboard(length: clipboard.value.count)
+        {
+            runClient(Request(op: "set", namespace: arguments[2], key: arguments[3], value: clipboard.value, tags: tags))
         } else {
             runClient(Request(op: "set", namespace: arguments[2], key: arguments[3], value: try SecretInput.fromStandardInput(), tags: tags))
         }
