@@ -75,8 +75,12 @@ descendants), for as long as that process stays alive.
   its parents ends at launchd without finding one, the daemon reads the
   caller's inherited `CLAUDE_PID` (its initial environment, same uid only)
   and anchors to that process if it is alive, has the daemon's uid, is a
-  Claude Code executable and started before the caller (a pid recycled after
-  the caller started never matches). A Claude ancestor always wins over the
+  Claude Code executable and started before the detached tree's root (the
+  caller's topmost ancestor directly under launchd, or the caller itself).
+  Everything in that tree inherited `CLAUDE_PID` from the session, so the
+  session predates the root; a recycled pid never inherits, even when a new
+  session lands on it while a long-lived detached tree that outlived the old
+  session starts a fresh child. A Claude ancestor always wins over the
   environment. Otherwise the caller pins to its own parent, as before (the
   ssh agent: its outermost shell). The
   daemon log records each time it used or ignored `CLAUDE_PID`.

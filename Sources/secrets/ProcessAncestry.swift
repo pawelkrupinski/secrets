@@ -39,7 +39,11 @@ struct AncestryWalk: Equatable {
     var claudeAncestor: SessionAnchor?
     var immediateParent: SessionAnchor?
     var outermostShell: SessionAnchor?
-    var endedAtLaunchd = false
+    /// The topmost process on the chain, the one whose parent is launchd: the
+    /// root of a detached tree (the caller itself if launchd is its parent).
+    /// Set exactly when the walk ended at launchd.
+    var detachedRoot: ProcessFacts?
+    var endedAtLaunchd: Bool { detachedRoot != nil }
 }
 
 enum AnchorSource: Equatable {
@@ -124,7 +128,7 @@ enum ProcessAncestry {
         for _ in 0..<maxDepth {
             let parent = current.parentPID
             if parent == 1 {
-                result.endedAtLaunchd = true
+                result.detachedRoot = current
                 return result
             }
             guard parent > 1, let candidate = facts(parent) else { return result }
@@ -144,15 +148,18 @@ enum ProcessAncestry {
     /// from its Claude Code session (`cmd &` from a shell that then exited) --
     /// the caller's inherited `CLAUDE_PID` names the session, accepted only if
     /// the caller and that process share the daemon's uid, that process is
-    /// alive and is a Claude Code executable, and it started BEFORE the caller:
-    /// a pid recycled by a newer process after the caller started never
-    /// matches, and the anchor (pid, path, start time) is the same identity
-    /// the daemon keys unlocks on, so a recycled pid is a different anchor.
+    /// alive and is a Claude Code executable, and it started BEFORE the
+    /// detached tree's root (the topmost ancestor under launchd). Every process
+    /// in that tree inherited CLAUDE_PID from the session, so the session must
+    /// predate the root; comparing against the caller instead would let a new
+    /// session that reused the pid after an old tree's session ended hand its
+    /// unlocks to that tree's next fresh child. The anchor (pid, path, start
+    /// time) is the identity the daemon keys unlocks on.
     /// Otherwise the given fallback (which then prompts on its own).
     static func decide(walk: AncestryWalk, fallback: SessionAnchor?, environmentClaudePID: pid_t?, daemonUID: uid_t,
                        facts: (pid_t) -> ProcessFacts?) -> AnchorDecision {
         if let claude = walk.claudeAncestor { return AnchorDecision(anchor: claude, source: .claudeAncestor) }
-        guard walk.endedAtLaunchd, let claudePID = environmentClaudePID else {
+        guard let root = walk.detachedRoot, let claudePID = environmentClaudePID else {
             return AnchorDecision(anchor: fallback, source: .fallback)
         }
         func rejected(_ reason: String) -> AnchorDecision {
@@ -163,7 +170,9 @@ enum ProcessAncestry {
         guard claudePID > 1, let claude = facts(claudePID) else { return rejected("CLAUDE_PID \(claudePID) not alive") }
         guard claude.uid == daemonUID else { return rejected("CLAUDE_PID \(claudePID) uid \(claude.uid) is not the daemon's") }
         guard looksLikeClaudeCode(claude.path) else { return rejected("CLAUDE_PID \(claudePID) is not Claude Code") }
-        guard claude.startedBefore(caller) else { return rejected("CLAUDE_PID \(claudePID) started after the caller") }
+        guard claude.startedBefore(root) else {
+            return rejected("CLAUDE_PID \(claudePID) started after the detached root \(root.pid)")
+        }
         return AnchorDecision(anchor: claude.anchor, source: .environmentClaudePID)
     }
 

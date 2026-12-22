@@ -4,7 +4,7 @@ import XCTest
 /// The anchor decision over injected process facts: a process detached from
 /// its Claude Code session (reparented to launchd) is anchored to the session
 /// its inherited `CLAUDE_PID` names, but only when that names a live,
-/// same-uid Claude Code process that started before the caller.
+/// same-uid Claude Code process that started before the detached tree's root.
 final class SessionAnchorTests: XCTestCase {
     let daemonUID: uid_t = 501
     let claudePath = "/Users/someone/.local/share/claude/versions/2.1.0"
@@ -65,8 +65,38 @@ final class SessionAnchorTests: XCTestCase {
     /// A newer `claude` that landed on the recycled pid after the caller started.
     func testDetachedCallerKeepsItsOwnParentWhenClaudePIDStartedAfterIt() {
         let decision = detachedDecision(claude: process(100, parent: 50, path: claudePath, started: 2_000, micros: 1))
-        XCTAssertEqual(decision.source, .environmentRejected("CLAUDE_PID 100 started after the caller"))
+        XCTAssertEqual(decision.source, .environmentRejected("CLAUDE_PID 100 started after the detached root 200"))
         XCTAssertEqual(decision.anchor?.pid, 200)
+    }
+
+    /// A long-lived detached tree keeps CLAUDE_PID after its session ended; a
+    /// new session that reuses the pid after the tree's root started (but
+    /// before this fresh caller) must not hand the caller its unlocks.
+    func testDetachedCallerKeepsItsOwnParentWhenClaudePIDStartedAfterTheDetachedRoot() {
+        let decision = detachedDecision(claude: process(100, parent: 50, path: claudePath, started: 1_999, micros: 1))
+        XCTAssertEqual(decision.source, .environmentRejected("CLAUDE_PID 100 started after the detached root 200"))
+        XCTAssertEqual(decision.anchor?.pid, 200)
+    }
+
+    /// The root is the topmost process under launchd, not the caller's parent.
+    func testTheDetachedRootIsTheTopmostAncestorUnderLaunchd() {
+        let facts = table([process(300, parent: 200, path: "/usr/local/bin/secrets", started: 2_000),
+                           process(200, parent: 150, path: "/bin/zsh", started: 1_999),
+                           process(150, parent: 1, path: "/bin/bash", started: 1_500)])
+        XCTAssertEqual(ProcessAncestry.walk(fromPeerPID: 300, facts: facts).detachedRoot?.pid, 150)
+    }
+
+    /// A caller that is itself directly under launchd is its own root.
+    func testACallerDirectlyUnderLaunchdIsItsOwnDetachedRoot() {
+        let claude = process(100, parent: 50, path: claudePath, started: 1_000)
+        let caller = process(300, parent: 1, path: "/usr/local/bin/secrets", started: 2_000)
+        let facts = table([caller, claude])
+        let walk = ProcessAncestry.walk(fromPeerPID: 300, facts: facts)
+        XCTAssertEqual(walk.detachedRoot, caller)
+        let decision = ProcessAncestry.decide(walk: walk, fallback: walk.immediateParent, environmentClaudePID: 100,
+                                              daemonUID: daemonUID, facts: facts)
+        XCTAssertEqual(decision.source, .environmentClaudePID)
+        XCTAssertEqual(decision.anchor, claude.anchor)
     }
 
     func testDetachedCallerWithoutClaudePIDKeepsItsOwnParent() {
