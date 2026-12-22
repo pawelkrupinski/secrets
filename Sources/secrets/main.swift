@@ -28,7 +28,7 @@ func printUsage() {
       lock-all                         panic switch: clear EVERY session's unlocks, from anywhere
       status [NAMESPACE]               show unlocked namespaces, or whether one is unlocked
       get NAMESPACE KEY [tag=value...] print the secret value for KEY (untagged, or the matching tagged variant)
-      set NAMESPACE KEY [tag=value...] store KEY: at a terminal, offers the clipboard's text first (Enter takes it),
+      set NAMESPACE KEY [tag=value...] store KEY (unlocking NAMESPACE first, Touch ID): at a terminal, offers the clipboard's text first (Enter takes it),
                                    else asks for the value (hidden, Enter ends it); otherwise reads stdin to EOF
                                    (refuses empty input)
       set NAMESPACE KEY --from-clipboard [--clear-clipboard] [tag=value...]
@@ -166,6 +166,10 @@ case "set":
     guard !clearClipboard || fromClipboard else { fail("--clear-clipboard goes with --from-clipboard") }
     guard let tags = parseTags(rest) else { print("bad tag argument, expected key=value"); exit(1) }
     do {
+        // Before any question: a person is asked for Touch ID first, not told after answering.
+        if let refused = try unlockIfLocked(arguments[2], send: { try sendRequest($0, socketPath: socketPath) }) {
+            fail(refused)
+        }
         if fromClipboard {
             let clipboard = try SecretInput.readClipboard()
             runClient(Request(op: "set", namespace: arguments[2], key: arguments[3], value: clipboard.value, tags: tags))

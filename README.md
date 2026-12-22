@@ -244,7 +244,10 @@ secrets lock                     # end authorization for every namespace (this s
 secrets lock-all                 # panic switch: clear EVERY session's unlocks, from any terminal
 ```
 
-At a terminal, `set` first offers the clipboard when it holds text: "Use
+`set`, like `run`, unlocks a locked namespace first with one Touch ID
+prompt, before it asks anything; a cancelled prompt stores nothing.
+
+At a terminal, `set` then offers the clipboard when it holds text: "Use
 the value on the clipboard (N characters)? [Y/n]" -- Enter or `y` stores it,
 `n` asks for the value instead (input hidden, Enter ends it, so a
 multi-line value goes in by the clipboard or a pipe), anything else is asked

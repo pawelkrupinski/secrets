@@ -63,3 +63,13 @@ func sendRequest(_ request: Request, socketPath: String) throws -> Response {
     guard !buffer.isEmpty else { throw ClientError.noResponse }
     return try JSONDecoder().decode(Response.self, from: Data(buffer))
 }
+
+/// A locked namespace is unlocked first, with one Touch ID prompt (the daemon shows it), so a
+/// person at `set` or `run` is asked for their finger rather than told to run `unlock`. Nil once
+/// unlocked; the daemon's reason when the unlock is refused or cancelled.
+func unlockIfLocked(_ namespace: String, send: (Request) throws -> Response) rethrows -> String? {
+    let status = try send(Request(op: "status", namespace: namespace, key: nil, value: nil, tags: nil))
+    guard status.locked ?? true else { return nil }
+    let unlocked = try send(Request(op: "unlock", namespace: namespace, key: nil, value: nil, tags: nil))
+    return unlocked.ok ? nil : (unlocked.error ?? "unlock failed")
+}

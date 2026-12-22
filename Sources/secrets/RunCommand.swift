@@ -33,10 +33,7 @@ func runWithSecrets(_ args: [String]) -> Never {
         }
     }
 
-    if request("status").locked ?? true {
-        let unlocked = request("unlock")
-        guard unlocked.ok else { fail(unlocked.error ?? "unlock failed") }
-    }
+    if let refused = unlockIfLocked(namespace, send: { request($0.op) }) { fail(refused) }
 
     // (environment name, vault key)
     var pairs: [(String, String)] = []
